@@ -1151,6 +1151,150 @@ const manual: GatewayAdapter = {
   },
 };
 
+// --------------------------------------------------------------- OpusTack Pay
+
+const OPUSTACK_BASE = "https://opustack-pay-production.up.railway.app";
+
+/**
+ * The OpusTack secret key exactly as issued: trimmed of the whitespace and
+ * quotes a value pasted into a dashboard tends to carry.
+ */
+export function opustackKey(): string | null {
+  const raw = env("OPUSTACK_SECRET_KEY");
+  if (!raw) return null;
+  const key = raw.trim().replace(/^["']|["']$/g, "").trim();
+  return key || null;
+}
+
+async function opustackRequest(
+  path: string,
+  init?: { method?: string; body?: unknown },
+): Promise<{ ok: true; data: Record<string, unknown>; status: number } | { ok: false; status: number; error: string }> {
+  const key = opustackKey();
+  if (!key) return { ok: false, status: 0, error: "Mobile money is not available right now" };
+  try {
+    const res = await fetch(`${OPUSTACK_BASE}${path}`, {
+      method: init?.method ?? "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: init?.body ? JSON.stringify(init.body) : undefined,
+      cache: "no-store",
+      signal: AbortSignal.timeout(25_000),
+    });
+    const json = (await res.json().catch(() => null)) as
+      | { status?: unknown; message?: unknown; data?: unknown }
+      | null;
+    if (!res.ok || json?.status !== true) {
+      const message = typeof json?.message === "string" ? json.message : `HTTP ${res.status}`;
+      console.error("[opustack]", path, res.status, message);
+      return { ok: false, status: res.status, error: message };
+    }
+    const data = (json.data && typeof json.data === "object" ? json.data : {}) as Record<string, unknown>;
+    return { ok: true, data, status: res.status };
+  } catch (err) {
+    console.error("[opustack]", path, err);
+    return { ok: false, status: 0, error: "Could not reach the payment service" };
+  }
+}
+
+/**
+ * OpusTack Pay (https://opustack-pay-production.up.railway.app).
+ *
+ * A deposit is initialized with our own reference, and the player is sent to
+ * OpusTack's hosted checkout to pick the network and approve the MoMo prompt.
+ * Amounts go over the wire as whole pesewas (GH₵25.00 is 2500). Nothing is
+ * credited until verify says the transaction is "success", and the amount
+ * credited is the amount verify reports, never more than was asked for.
+ */
+const opustack: GatewayAdapter = {
+  id: "opustack",
+  label: "Mobile Money",
+  async start({ reference, amount, currency, email, redirectUrl }) {
+    let origin: string;
+    try {
+      origin = new URL(redirectUrl).origin;
+    } catch {
+      return { ok: false, error: "Mobile money is not available right now" };
+    }
+
+    const minor = Math.round(amount * 100);
+    if (minor < 100) return { ok: false, error: "The minimum deposit is 1.00" };
+
+    // OpusTack sends the player back to callback_url?reference=… — the
+    // reference it appends is ours, because we pass it in. That route
+    // settles what it can and then shows the account.
+    const callbackUrl = `${origin}/api/deposits/opustack`;
+    const host = new URL(origin).hostname;
+
+    const created = await opustackRequest("/v1/transactions/initialize", {
+      method: "POST",
+      body: {
+        email: email || `deposit+${reference.toLowerCase()}@${host}`,
+        amount: minor,
+        currency: (currency || "GHS").toUpperCase(),
+        reference,
+        callback_url: callbackUrl,
+        metadata: { reference },
+      },
+    });
+
+    if (!created.ok) {
+      // A rejected key or paused live payments are ours to fix, not the
+      // player's. They get a plain message; the real one is in the logs.
+      if (created.status === 401 || created.status === 403) {
+        return { ok: false, error: "Deposits are being set up. Please try again shortly." };
+      }
+      if (created.status === 409) return { ok: false, error: "That deposit was already started. Try again." };
+      return { ok: false, error: "Could not start your payment. Please try again." };
+    }
+
+    const url = typeof created.data.authorization_url === "string" ? created.data.authorization_url : "";
+    let checkout: URL | null = null;
+    try {
+      checkout = url ? new URL(url) : null;
+    } catch {
+      checkout = null;
+    }
+    if (!checkout || checkout.protocol !== "https:") {
+      console.error("[opustack] initialize returned no usable checkout URL", { reference });
+      return { ok: false, error: "Could not open the payment page" };
+    }
+
+    return {
+      ok: true,
+      redirectUrl: checkout.toString(),
+      metadata: {
+        opustack_reference: typeof created.data.reference === "string" ? created.data.reference : reference,
+        opustack_access_code: typeof created.data.access_code === "string" ? created.data.access_code : undefined,
+      },
+    };
+  },
+
+  async status(reference, meta) {
+    const ref = typeof meta?.opustack_reference === "string" && meta.opustack_reference ? meta.opustack_reference : reference;
+    const found = await opustackRequest(`/v1/transactions/verify/${encodeURIComponent(ref)}`);
+    // Not found yet, a network blip or a 5xx all mean "not paid yet", never
+    // "failed": a player who approved the prompt must not be marked refused.
+    if (!found.ok) return { status: "pending" };
+
+    const state = String(found.data.status ?? "").toLowerCase();
+    if (state === "success") {
+      const minor = Number(found.data.amount);
+      return {
+        status: "confirmed",
+        paidAmount: Number.isFinite(minor) && minor > 0 ? minor / 100 : undefined,
+        paidCurrency: typeof found.data.currency === "string" ? found.data.currency : undefined,
+      };
+    }
+    if (state === "failed" || state === "reversed") return { status: "failed" };
+    if (state && state !== "pending") console.warn("[opustack] unmapped status", { reference, state });
+    return { status: "pending" };
+  },
+};
+
 const ADAPTERS: Record<Gateway, GatewayAdapter> = {
   flutterwave_momo: flutterwaveMomo,
   flutterwave_card: flutterwaveCard,
@@ -1159,6 +1303,7 @@ const ADAPTERS: Record<Gateway, GatewayAdapter> = {
   pycue,
   akwapay,
   alphapay,
+  opustack,
   manual,
 };
 
