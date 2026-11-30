@@ -737,7 +737,8 @@ const pycue: GatewayAdapter = {
 const AKWAPAY_BASE = "https://akwapayapi.onrender.com/v1";
 
 /**
- * AkwaPay: Ghana mobile money, two endpoints and nothing else.
+ * AkwaPay, now branded ShinobiPay (docs at shinobipay.vercel.app/docs): Ghana
+ * mobile money. Webhooks land on /api/deposits/akwapay.
  *
  * Amounts are integer pesewas in both directions, which is the opposite of
  * theTeller and the one thing here that would cost real money to get wrong.
@@ -841,9 +842,11 @@ const akwapay: GatewayAdapter = {
       }
       if (["failed", "canceled", "cancelled", "expired"].includes(state)) return { status: "failed" };
 
-      // requires_action is the prompt sitting on the handset. Anything we do
-      // not recognise is left pending rather than read as a refusal.
-      if (state && !["requires_action", "processing", "pending"].includes(state)) {
+      // requires_action is the prompt sitting on the handset. "unknown" is
+      // documented as a gateway that gave no clear answer: the customer may
+      // have been debited, so it is never read as a refusal. Anything we do
+      // not recognise is left pending too.
+      if (state && !["created", "requires_action", "processing", "pending", "unknown"].includes(state)) {
         console.warn("[akwapay] unmapped status", { reference, id, state });
       }
       return { status: "pending" };
