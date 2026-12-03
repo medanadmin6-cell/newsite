@@ -98,6 +98,12 @@ export function HomeBoard() {
   }, [feed, league]);
 
   const custom = useMemo(() => (feed ?? []).filter((match) => match.source === "custom"), [feed]);
+  // Every bettable feed match, API-Football or the ESPN fallback alike, so the
+  // home page is never just the custom matches and whatever is in play.
+  const upcoming = useMemo(
+    () => (feed ?? []).filter((match) => !match.isLive && isSoccer(match) && match.source !== "custom"),
+    [feed],
+  );
   const live = useMemo(
     () => (feed ?? []).filter((match) => match.isLive && isSoccer(match) && match.source !== "custom"),
     [feed],
@@ -269,6 +275,24 @@ export function HomeBoard() {
               </p>
             )}
           </div>
+        </section>
+
+        <section className="rounded-2xl bg-white p-3 shadow-sm">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="flex items-center gap-1.5 text-[13px] font-black tracking-wide text-[var(--text-bright)]">
+              <Calendar size={14} className="text-[var(--accent)]" />
+              UPCOMING MATCHES
+            </h2>
+            <Link href="/?tab=football" className="text-[12px] font-bold text-[var(--text-muted)]">
+              All &gt;
+            </Link>
+          </div>
+          <MatchList
+            tab="upcoming"
+            matches={feed === null ? null : upcoming}
+            limit={40}
+            emptyLabel="No upcoming matches right now. Check back shortly."
+          />
         </section>
 
         {custom.length > 0 && <MatchList matches={custom} />}
