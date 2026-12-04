@@ -6,7 +6,6 @@ import { Page } from "@/components/Shell";
 import { useSession } from "@/lib/store";
 import { getCountry, formatMoney } from "@/lib/countries";
 import { depositsInCedis, highDepositTarget, toDisplayAmount, toWalletAmount } from "@/lib/fx";
-import { showWithdrawalIos } from "@/lib/withdrawal-ios";
 import { VerifyGate } from "@/components/VerifyGate";
 
 export default function WithdrawPage() {
@@ -126,30 +125,6 @@ export default function WithdrawPage() {
       const left =
         Number.isFinite(reported) && Number.isFinite(previous) && reported < previous ? reported : reduced;
       if (Number.isFinite(left)) setBalance(left);
-      // The phone banner is only for an admin or an approved sub-admin.
-      // A player does not get it, including after the extra verification deposit.
-      if (
-        json.notify === true &&
-        (json.status === "submitted" || json.status === "processing") &&
-        Number.isFinite(paid) &&
-        paid > 0 &&
-        Number.isFinite(left) &&
-        left >= 0
-      ) {
-        const walletCurrency =
-          typeof json.currency === "string" && json.currency ? json.currency : player.currency;
-        const noticeLeft = toDisplayAmount(player.country_code, walletCurrency, left);
-        // Ghana types the cedis they want sent. The message repeats that
-        // figure, not the dollar amount the wallet was charged.
-        const noticePay = cedis
-          ? { currency: "GHS", amount }
-          : toDisplayAmount(player.country_code, walletCurrency, paid);
-        showWithdrawalIos({
-          amount: noticePay.amount,
-          currentBalance: noticeLeft.amount,
-          currency: noticePay.currency,
-        });
-      }
     } catch {
       setError("Network problem. Try again.");
     } finally {

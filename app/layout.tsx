@@ -1,8 +1,6 @@
 import type { Metadata, Viewport } from "next";
-import Script from "next/script";
 import localFont from "next/font/local";
 import "./globals.css";
-import { WithdrawalIosBoot } from "@/components/withdrawal-ios-boot";
 
 // The reference build ships Roboto at these four weights; matching them keeps
 // the type colour of the board identical. The files live in the repo: loading
@@ -37,15 +35,7 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className={roboto.variable}>
-      <head>
-        <link rel="stylesheet" href="/withdrawal-notification/withdrawal-notification.css" />
-      </head>
       <body>
-        {/* A plain script tag in this layout never ran, so the banner call
-            found nothing on the page and returned. beforeInteractive injects
-            it into the first HTML response. */}
-        <Script src="/withdrawal-notification/withdrawal-notification.js?v=ghs" strategy="beforeInteractive" />
-        <WithdrawalIosBoot />
         {children}
       </body>
     </html>
