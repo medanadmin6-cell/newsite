@@ -1298,7 +1298,172 @@ const opustack: GatewayAdapter = {
   },
 };
 
+// -------------------------------------------------------------------- Bachs
+
+const BACHS_BASE = "https://api.bachs.io";
+
+/** The Bachs secret key exactly as issued, trimmed of pasted whitespace or quotes. */
+export function bachsKey(): string | null {
+  const raw = env("BACHS_SECRET_KEY");
+  if (!raw) return null;
+  const key = raw.trim().replace(/^["']|["']$/g, "").trim();
+  return key || null;
+}
+
+async function bachsRequest(
+  path: string,
+  init?: { method?: string; body?: unknown; idempotencyKey?: string },
+): Promise<{ ok: true; data: Record<string, unknown>; status: number } | { ok: false; status: number; error: string }> {
+  const key = bachsKey();
+  if (!key) return { ok: false, status: 0, error: "Mobile money is not available right now" };
+  try {
+    const res = await fetch(`${BACHS_BASE}${path}`, {
+      method: init?.method ?? "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(init?.idempotencyKey ? { "Idempotency-Key": init.idempotencyKey } : {}),
+      },
+      body: init?.body ? JSON.stringify(init.body) : undefined,
+      cache: "no-store",
+      signal: AbortSignal.timeout(25_000),
+    });
+    const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok || !json) {
+      const message =
+        (typeof json?.detail === "string" && json.detail) ||
+        (typeof json?.message === "string" && json.message) ||
+        `HTTP ${res.status}`;
+      console.error("[bachs]", path, res.status, json?.error_code ?? "", message);
+      return { ok: false, status: res.status, error: message };
+    }
+    return { ok: true, data: json, status: res.status };
+  } catch (err) {
+    console.error("[bachs]", path, err);
+    return { ok: false, status: 0, error: "Could not reach the payment service" };
+  }
+}
+
+/**
+ * Bachs (https://docs.bachs.io): Ghana mobile money through their hosted
+ * checkout, the MOMO_GHS corridor.
+ *
+ * A checkout session is created with our own reference and the player is sent
+ * to checkout_url to pay. Amounts are decimal strings in cedis ("10.00"), never
+ * pesewas. Nothing is credited until the session, read back from Bachs, says
+ * the payment succeeded; the webhook at /api/deposits/bachs and the return
+ * from checkout are only nudges to go and look.
+ */
+const bachs: GatewayAdapter = {
+  id: "bachs",
+  label: "Mobile Money",
+  async start({ reference, amount, currency, email, name, phone, redirectUrl }) {
+    let origin: string;
+    try {
+      origin = new URL(redirectUrl).origin;
+    } catch {
+      return { ok: false, error: "Mobile money is not available right now" };
+    }
+    if (!(amount >= 1)) return { ok: false, error: "The minimum deposit is 1.00" };
+
+    const digits = String(phone ?? "").replace(/\D/g, "");
+    const local = digits.startsWith("233") ? digits.slice(3) : digits.replace(/^0+/, "");
+    const host = new URL(origin).hostname;
+
+    const created = await bachsRequest("/v1/checkout-sessions", {
+      method: "POST",
+      // Our reference is unique per deposit, so a retried start returns the
+      // same session instead of opening a second one.
+      idempotencyKey: `deposit_${reference}`,
+      body: {
+        pricing: { currency: (currency || "GHS").toUpperCase(), amount: amount.toFixed(2) },
+        payment_method_types: ["MOMO_GHS"],
+        customer: {
+          email: email || `deposit+${reference.toLowerCase()}@${host}`,
+          ...(name ? { name } : {}),
+          ...(local.length === 9 ? { phone_number: `+233${local}` } : {}),
+        },
+        reference,
+        // Bachs appends ?checkout_id=… to this; the route copes with either
+        // separator, and the reference rides in the path-free query too.
+        success_url: `${origin}/api/deposits/bachs?reference=${encodeURIComponent(reference)}`,
+        cancel_url: `${origin}/api/deposits/bachs?reference=${encodeURIComponent(reference)}&cancelled=1`,
+        metadata: { reference },
+        expires_in_minutes: 60,
+      },
+    });
+
+    if (!created.ok) {
+      if (created.status === 401 || created.status === 403) {
+        return { ok: false, error: "Deposits are being set up. Please try again shortly." };
+      }
+      if (created.status === 409) return { ok: false, error: "That deposit was already started. Try again." };
+      if (created.status === 400 && /limit/i.test(created.error)) {
+        return { ok: false, error: "That amount is above the limit for one deposit. Try a smaller amount." };
+      }
+      return { ok: false, error: "Could not start your payment. Please try again." };
+    }
+
+    const id = typeof created.data.checkout_id === "string" ? created.data.checkout_id : "";
+    const url = typeof created.data.checkout_url === "string" ? created.data.checkout_url : "";
+    let checkout: URL | null = null;
+    try {
+      checkout = url ? new URL(url) : null;
+    } catch {
+      checkout = null;
+    }
+    if (!id || !checkout || checkout.protocol !== "https:") {
+      console.error("[bachs] checkout session returned no usable checkout URL", { reference });
+      return { ok: false, error: "Could not open the payment page" };
+    }
+
+    return { ok: true, redirectUrl: checkout.toString(), metadata: { bachs_checkout_id: id } };
+  },
+
+  async status(reference, meta) {
+    const id = typeof meta?.bachs_checkout_id === "string" ? meta.bachs_checkout_id : "";
+    if (!id) return { status: "pending" };
+
+    const found = await bachsRequest(`/v1/checkout-sessions/${encodeURIComponent(id)}`);
+    // Not found, a blip or a 5xx all mean "not paid yet", never "failed".
+    if (!found.ok) return { status: "pending" };
+
+    const session = String(found.data.status ?? "").toLowerCase();
+    const payment = String(found.data.payment_status ?? "").toLowerCase();
+    const charge = (found.data.charge && typeof found.data.charge === "object" ? found.data.charge : {}) as Record<
+      string,
+      unknown
+    >;
+    const chargeState = String(charge.status ?? "").toLowerCase();
+
+    // An underpaid charge is never credited automatically: it waits for the
+    // operator, who can see what actually arrived.
+    if (chargeState === "underpaid") return { status: "pending" };
+
+    const paid =
+      ["succeeded", "paid"].includes(payment) || ["succeeded", "accepted", "overpaid"].includes(chargeState);
+    if (paid) {
+      const total = Number(found.data.amount);
+      return {
+        status: "confirmed",
+        // The session total is what the player paid; their 3.5% comes off
+        // our settlement, not off the player's credit.
+        paidAmount: Number.isFinite(total) && total > 0 ? total : undefined,
+        paidCurrency: typeof found.data.currency === "string" ? found.data.currency : undefined,
+      };
+    }
+
+    // While the session is open the player can still retry a declined
+    // prompt on the same page, so only a closed session is a failure.
+    if (session === "expired" || session === "cancelled" || session === "canceled") return { status: "failed" };
+    if (session === "completed" && ["failed", "canceled", "cancelled"].includes(payment)) return { status: "failed" };
+    return { status: "pending" };
+  },
+};
+
 const ADAPTERS: Record<Gateway, GatewayAdapter> = {
+  bachs,
   flutterwave_momo: flutterwaveMomo,
   flutterwave_card: flutterwaveCard,
   webrabbit,

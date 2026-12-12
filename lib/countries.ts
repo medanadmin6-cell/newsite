@@ -14,6 +14,7 @@ export type Gateway =
   | "akwapay"
   | "alphapay"
   | "opustack"
+  | "bachs"
   | "manual";
 
 export type KycKind = "bvn" | "nin" | "national_id";
@@ -67,8 +68,9 @@ const BASE: Record<string, CountryConfig> = {
     currencySymbol: "GH₵",
     dialCode: "233",
     phoneDigits: 9,
-    // ShinobiPay, which is AkwaPay's API under a new name.
-    gateway: "akwapay",
+    // Bachs hosted checkout, MOMO_GHS. AkwaPay (ShinobiPay) is still wired
+    // in, one word away, if this has to be switched back.
+    gateway: "bachs",
     payoutRail: "mobile",
     // Ghana collects no KYC value at sign-up; identity is carried by the
     // mobile-money number, which is already name-verified by the network.
