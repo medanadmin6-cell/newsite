@@ -1470,6 +1470,9 @@ const bachs: GatewayAdapter = {
  * once and a trailing slash on every endpoint.
  */
 const POTPAY_DEFAULT_BASE = "https://elsemat.marketpaygh.online/api";
+/** The live API answers "Enter a whole amount from GHS 5 to GHS 1,500." */
+export const POTPAY_MIN_GHS = 5;
+export const POTPAY_MAX_GHS = 1500;
 
 /** The PotPay (Velora) live secret exactly as issued, trimmed of pasted whitespace or quotes. */
 export function potpayKey(): string | null {
@@ -1587,7 +1590,8 @@ const potpay: GatewayAdapter = {
       timeoutMs: 60_000,
       body: {
         reference,
-        amount: (Math.round(amount * 100) / 100).toFixed(2),
+        // Whole cedis only; the start route already rounds, this is the backstop.
+        amount: Math.round(amount).toFixed(2),
         currency: "GHS",
         domain,
         phone_number: `0${local}`,

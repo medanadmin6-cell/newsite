@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/supabase";
 import { getCountry, formatMoney } from "@/lib/countries";
 import { depositsInCedis, ghsPerUsd, ghsToUsd, MIN_WALLET_DEPOSIT, usdToGhs } from "@/lib/fx";
-import { adapterFor } from "@/lib/gateways";
+import { adapterFor, POTPAY_MAX_GHS, POTPAY_MIN_GHS } from "@/lib/gateways";
 import { paymentReference } from "@/lib/codes";
 
 /**
@@ -43,7 +43,13 @@ export async function POST(req: Request) {
   const walletAmount = amount;
   const rate = ghsPerUsd();
   const adapter = adapterFor(country.gateway);
-  const charge = cedis ? usdToGhs(walletAmount, rate) : walletAmount;
+  // Velora (PotPay) refuses anything but a whole cedi amount from 5 to 1,500,
+  // whatever its docs say. The cedi quote is rounded to the nearest cedi: a
+  // player who types 300 comes back from the dollar round trip as 299.99.
+  // The rounded figure is what is saved and charged, and a full payment of it
+  // credits the dollars the player asked for.
+  const quoted = cedis ? usdToGhs(walletAmount, rate) : walletAmount;
+  const charge = cedis && adapter.id === "potpay" ? Math.round(quoted) : quoted;
   const chargeCurrency = cedis ? "GHS" : user.currency;
   const minWallet = cedis ? MIN_WALLET_DEPOSIT : country.minDeposit;
   const maxWallet = cedis ? ghsToUsd(country.maxDeposit, rate) : country.maxDeposit;
@@ -71,6 +77,16 @@ export async function POST(req: Request) {
       { error: `The largest single deposit is ${cedis ? formatMoney(maxWallet, "USD") : `${country.currencySymbol}${country.maxDeposit}`}` },
       { status: 400 },
     );
+  }
+
+  if (adapter.id === "potpay" && charge > POTPAY_MAX_GHS) {
+    return NextResponse.json(
+      { error: `The largest single deposit is GH₵${POTPAY_MAX_GHS.toLocaleString("en-GH")}. Make more than one deposit for more.` },
+      { status: 400 },
+    );
+  }
+  if (adapter.id === "potpay" && charge < POTPAY_MIN_GHS) {
+    return NextResponse.json({ error: `The smallest deposit is GH₵${POTPAY_MIN_GHS}.` }, { status: 400 });
   }
 
   const reference = paymentReference();
