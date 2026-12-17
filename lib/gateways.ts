@@ -1462,7 +1462,191 @@ const bachs: GatewayAdapter = {
   },
 };
 
+// ------------------------------------------------------------------- PotPay
+
+const POTPAY_DEFAULT_BASE = "https://potpay.online/backend-api";
+/** PotPay takes whole cedis only, from 5 to 1,500. */
+export const POTPAY_MIN_GHS = 5;
+export const POTPAY_MAX_GHS = 1500;
+
+/** The PotPay live secret exactly as issued, trimmed of pasted whitespace or quotes. */
+export function potpayKey(): string | null {
+  const raw = env("POTPAY_SECRET_KEY");
+  if (!raw) return null;
+  const key = raw.trim().replace(/^["']|["']$/g, "").trim();
+  return key || null;
+}
+
+function potpayBase(): string {
+  return (env("POTPAY_API_BASE") ?? POTPAY_DEFAULT_BASE).trim().replace(/\/+$/, "");
+}
+
+async function potpayRequest(
+  path: string,
+  init?: { method?: string; body?: unknown },
+): Promise<{ ok: true; data: Record<string, unknown>; status: number } | { ok: false; status: number; error: string }> {
+  const key = potpayKey();
+  if (!key) return { ok: false, status: 0, error: "Mobile money is not available right now" };
+  try {
+    const res = await fetch(`${potpayBase()}${path}`, {
+      method: init?.method ?? "GET",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: init?.body ? JSON.stringify(init.body) : undefined,
+      cache: "no-store",
+      signal: AbortSignal.timeout(25_000),
+    });
+    const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok || !json) {
+      const message =
+        (typeof json?.detail === "string" && json.detail) ||
+        (typeof json?.message === "string" && json.message) ||
+        (typeof json?.error === "string" && json.error) ||
+        `HTTP ${res.status}`;
+      console.error("[potpay]", path, res.status, message, json && typeof json === "object" ? json : "");
+      return { ok: false, status: res.status, error: message };
+    }
+    // Some answers wrap the payload in `data`; read through it when present.
+    const data = (json.data && typeof json.data === "object" ? { ...json, ...(json.data as object) } : json) as Record<
+      string,
+      unknown
+    >;
+    return { ok: true, data, status: res.status };
+  } catch (err) {
+    console.error("[potpay]", path, err);
+    return { ok: false, status: 0, error: "Could not reach the payment service" };
+  }
+}
+
+/**
+ * PotPay (https://potpay.online): Ghana mobile money through a hosted OTP
+ * checkout.
+ *
+ * Initialize sends the player only an SMS code, never a charge. They are sent
+ * to the exact checkout_url PotPay returns, type the code, and approve the
+ * MoMo prompt from their network. PotPay picks the network from the number, so
+ * none is sent. Amounts are whole cedis as a decimal string ("10.00").
+ *
+ * Nothing is credited until verify, asked with our own reference, says
+ * "success" for that reference, in GHS, for exactly the amount we saved. The
+ * signed callback at /api/deposits/potpay is only a nudge to go and verify.
+ */
+const potpay: GatewayAdapter = {
+  id: "potpay",
+  label: "Mobile Money",
+  async start({ reference, amount, currency, phone, name, redirectUrl }) {
+    let origin: string;
+    try {
+      origin = new URL(redirectUrl).origin;
+    } catch {
+      return { ok: false, error: "Mobile money is not available right now" };
+    }
+    if ((currency || "GHS").toUpperCase() !== "GHS") {
+      return { ok: false, error: "Mobile money is not available right now" };
+    }
+    if (!Number.isInteger(amount)) {
+      return { ok: false, error: "Enter a whole cedi amount." };
+    }
+    if (amount < POTPAY_MIN_GHS) return { ok: false, error: `The smallest deposit is GH₵${POTPAY_MIN_GHS}.` };
+    if (amount > POTPAY_MAX_GHS) {
+      return { ok: false, error: `The largest single deposit is GH₵${POTPAY_MAX_GHS.toLocaleString("en-GH")}.` };
+    }
+
+    const digits = String(phone ?? "").replace(/\D/g, "");
+    const local = digits.startsWith("233") ? digits.slice(3) : digits.replace(/^0+/, "");
+    if (local.length !== 9) return { ok: false, error: "Enter a valid mobile money number." };
+
+    const domain = (env("POTPAY_DOMAIN") ?? new URL(origin).hostname).trim();
+
+    const created = await potpayRequest("/payments/initialize/", {
+      method: "POST",
+      body: {
+        reference,
+        amount: amount.toFixed(2),
+        currency: "GHS",
+        domain,
+        phone_number: `0${local}`,
+        customer_name: (name || "").trim() || "Customer",
+        callback_url: `${origin}/api/deposits/potpay`,
+      },
+    });
+
+    if (!created.ok) {
+      if (created.status === 401 || created.status === 403) {
+        return { ok: false, error: "Deposits are being set up. Please try again shortly." };
+      }
+      if (created.status === 429) {
+        return { ok: false, error: "Too many payment attempts. Wait a minute, then try again." };
+      }
+      if (created.status === 409) return { ok: false, error: "That deposit was already started. Try again." };
+      if (created.status === 400) {
+        return { ok: false, error: "That payment was not accepted. Check the number and amount, then try again." };
+      }
+      return { ok: false, error: "Could not start your payment. Please try again." };
+    }
+
+    // The player goes to the exact URL PotPay returned, nothing rebuilt.
+    const url = typeof created.data.checkout_url === "string" ? created.data.checkout_url : "";
+    let checkout: URL | null = null;
+    try {
+      checkout = url ? new URL(url) : null;
+    } catch {
+      checkout = null;
+    }
+    if (!checkout || checkout.protocol !== "https:") {
+      console.error("[potpay] initialize returned no usable checkout URL", { reference, status: created.data.status });
+      return { ok: false, error: "Could not open the payment page" };
+    }
+
+    return {
+      ok: true,
+      redirectUrl: url,
+      metadata: { potpay_reference: reference, potpay_amount: amount.toFixed(2), potpay_checkout_url: url },
+    };
+  },
+
+  async status(reference, meta) {
+    const ref = typeof meta?.potpay_reference === "string" && meta.potpay_reference ? meta.potpay_reference : reference;
+    const found = await potpayRequest(`/payments/verify/${encodeURIComponent(ref)}/`);
+    // Not found, a blip, a 429 or a 5xx all mean "not paid yet", never "failed".
+    if (!found.ok) return { status: "pending" };
+
+    const state = String(found.data.status ?? "").toLowerCase();
+    if (state === "success" || state === "successful" || state === "succeeded") {
+      const theirRef = typeof found.data.reference === "string" ? found.data.reference : "";
+      const theirCurrency = String(found.data.currency ?? "").toUpperCase();
+      const paid = Number(found.data.amount);
+      // The exact gross we saved at start; an older row without it falls back
+      // to settledAmount, which never credits above the request.
+      const expected = Number(meta?.potpay_amount);
+      const amountMatches = !Number.isFinite(expected) || expected <= 0 || Math.abs(paid - expected) < 0.005;
+      if (theirRef !== ref || theirCurrency !== "GHS" || !Number.isFinite(paid) || paid <= 0 || !amountMatches) {
+        // A success we cannot tie to this order is never credited on its own.
+        console.error("[potpay] success did not match the saved order", {
+          reference,
+          theirRef,
+          theirCurrency,
+          amount: found.data.amount,
+        });
+        return { status: "pending" };
+      }
+      return { status: "confirmed", paidAmount: paid, paidCurrency: "GHS" };
+    }
+    if (["failed", "declined", "cancelled", "canceled", "expired", "reversed"].includes(state)) {
+      return { status: "failed" };
+    }
+    if (state && !["pending", "processing", "otp_required", "initialized"].includes(state)) {
+      console.warn("[potpay] unmapped status", { reference, state });
+    }
+    return { status: "pending" };
+  },
+};
+
 const ADAPTERS: Record<Gateway, GatewayAdapter> = {
+  potpay,
   bachs,
   flutterwave_momo: flutterwaveMomo,
   flutterwave_card: flutterwaveCard,
