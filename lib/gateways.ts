@@ -1464,12 +1464,14 @@ const bachs: GatewayAdapter = {
 
 // ------------------------------------------------------------------- PotPay
 
-const POTPAY_DEFAULT_BASE = "https://potpay.online/backend-api";
-/** PotPay takes whole cedis only, from 5 to 1,500. */
-export const POTPAY_MIN_GHS = 5;
-export const POTPAY_MAX_GHS = 1500;
+/**
+ * PotPay's API, now run as Velora. /backend-api is their browser proxy and the
+ * old potpay.online address is retired; merchants call this host with /api
+ * once and a trailing slash on every endpoint.
+ */
+const POTPAY_DEFAULT_BASE = "https://elsemat.marketpaygh.online/api";
 
-/** The PotPay live secret exactly as issued, trimmed of pasted whitespace or quotes. */
+/** The PotPay (Velora) live secret exactly as issued, trimmed of pasted whitespace or quotes. */
 export function potpayKey(): string | null {
   const raw = env("POTPAY_SECRET_KEY");
   if (!raw) return null;
@@ -1478,15 +1480,39 @@ export function potpayKey(): string | null {
 }
 
 function potpayBase(): string {
-  return (env("POTPAY_API_BASE") ?? POTPAY_DEFAULT_BASE).trim().replace(/\/+$/, "");
+  const set = (env("POTPAY_API_BASE") ?? "").trim().replace(/\/+$/, "");
+  // A base left over from the retired potpay.online address, or Velora's
+  // /backend-api browser proxy, would fail every call: fall back instead.
+  if (!set || /potpay\.online|\/backend-api/i.test(set)) return POTPAY_DEFAULT_BASE;
+  return set;
+}
+
+/** The human message in a Velora error body: detail, message, error.message, or the first field error. */
+function potpayErrorText(json: Record<string, unknown> | null): string {
+  if (!json) return "";
+  const pick = (v: unknown): string =>
+    typeof v === "string" ? v.trim() : Array.isArray(v) && typeof v[0] === "string" ? v[0].trim() : "";
+  const err = json.error;
+  const nested = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  const direct =
+    pick(json.detail) || pick(json.message) || pick(nested?.message) || pick(nested?.detail) || pick(err);
+  if (direct) return direct;
+  for (const [field, value] of Object.entries(json)) {
+    const text = pick(value);
+    if (text && field !== "status") return text;
+  }
+  return "";
 }
 
 async function potpayRequest(
   path: string,
-  init?: { method?: string; body?: unknown },
-): Promise<{ ok: true; data: Record<string, unknown>; status: number } | { ok: false; status: number; error: string }> {
+  init?: { method?: string; body?: unknown; timeoutMs?: number },
+): Promise<
+  | { ok: true; data: Record<string, unknown>; status: number }
+  | { ok: false; status: number; error: string; timedOut?: boolean }
+> {
   const key = potpayKey();
-  if (!key) return { ok: false, status: 0, error: "Mobile money is not available right now" };
+  if (!key) return { ok: false, status: 0, error: "" };
   try {
     const res = await fetch(`${potpayBase()}${path}`, {
       method: init?.method ?? "GET",
@@ -1497,16 +1523,14 @@ async function potpayRequest(
       },
       body: init?.body ? JSON.stringify(init.body) : undefined,
       cache: "no-store",
-      signal: AbortSignal.timeout(25_000),
+      signal: AbortSignal.timeout(init?.timeoutMs ?? 20_000),
     });
     const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (!res.ok || !json) {
-      const message =
-        (typeof json?.detail === "string" && json.detail) ||
-        (typeof json?.message === "string" && json.message) ||
-        (typeof json?.error === "string" && json.error) ||
-        `HTTP ${res.status}`;
-      console.error("[potpay]", path, res.status, message, json && typeof json === "object" ? json : "");
+      const message = potpayErrorText(json);
+      // UTC time, status and path (which carries our reference) for support.
+      // Never the Authorization header or the secret.
+      console.error("[potpay]", new Date().toISOString(), path, res.status, message || "(no JSON body)");
       return { ok: false, status: res.status, error: message };
     }
     // Some answers wrap the payload in `data`; read through it when present.
@@ -1516,19 +1540,21 @@ async function potpayRequest(
     >;
     return { ok: true, data, status: res.status };
   } catch (err) {
-    console.error("[potpay]", path, err);
-    return { ok: false, status: 0, error: "Could not reach the payment service" };
+    const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+    console.error("[potpay]", new Date().toISOString(), path, timedOut ? "timed out" : "unreachable", err);
+    return { ok: false, status: 0, error: "", timedOut };
   }
 }
 
 /**
- * PotPay (https://potpay.online): Ghana mobile money through a hosted OTP
- * checkout.
+ * PotPay, now Velora (https://velora.marketpaygh.online): Ghana mobile money
+ * through a hosted OTP checkout.
  *
  * Initialize sends the player only an SMS code, never a charge. They are sent
- * to the exact checkout_url PotPay returns, type the code, and approve the
- * MoMo prompt from their network. PotPay picks the network from the number, so
- * none is sent. Amounts are whole cedis as a decimal string ("10.00").
+ * to the exact checkout_url returned, type the code, and approve the MoMo
+ * prompt from their network. Velora picks the network from the number, so
+ * none is sent. Amounts are a decimal string in cedis ("10.00"); the limits
+ * are Velora's, and its own message is shown when an amount is refused.
  *
  * Nothing is credited until verify, asked with our own reference, says
  * "success" for that reference, in GHS, for exactly the amount we saved. The
@@ -1544,16 +1570,10 @@ const potpay: GatewayAdapter = {
     } catch {
       return { ok: false, error: "Mobile money is not available right now" };
     }
-    if ((currency || "GHS").toUpperCase() !== "GHS") {
+    if ((currency || "GHS").toUpperCase() !== "GHS" || !potpayKey()) {
       return { ok: false, error: "Mobile money is not available right now" };
     }
-    if (!Number.isInteger(amount)) {
-      return { ok: false, error: "Enter a whole cedi amount." };
-    }
-    if (amount < POTPAY_MIN_GHS) return { ok: false, error: `The smallest deposit is GH₵${POTPAY_MIN_GHS}.` };
-    if (amount > POTPAY_MAX_GHS) {
-      return { ok: false, error: `The largest single deposit is GH₵${POTPAY_MAX_GHS.toLocaleString("en-GH")}.` };
-    }
+    if (!(amount > 0)) return { ok: false, error: "Enter an amount" };
 
     const digits = String(phone ?? "").replace(/\D/g, "");
     const local = digits.startsWith("233") ? digits.slice(3) : digits.replace(/^0+/, "");
@@ -1563,9 +1583,11 @@ const potpay: GatewayAdapter = {
 
     const created = await potpayRequest("/payments/initialize/", {
       method: "POST",
+      // Initialization can take up to a minute while the SMS goes out.
+      timeoutMs: 60_000,
       body: {
         reference,
-        amount: amount.toFixed(2),
+        amount: (Math.round(amount * 100) / 100).toFixed(2),
         currency: "GHS",
         domain,
         phone_number: `0${local}`,
@@ -1575,17 +1597,33 @@ const potpay: GatewayAdapter = {
     });
 
     if (!created.ok) {
-      if (created.status === 401 || created.status === 403) {
+      // An unanswered initialize has an unknown outcome, but it can only ever
+      // have sent an SMS: no charge happens until the player types that code
+      // on the checkout page, and they never got its URL. Nothing is retried.
+      if (created.status === 0) {
+        return {
+          ok: false,
+          error: created.timedOut
+            ? "The payment service took too long to answer. Please try again."
+            : "Could not reach the payment service. Please try again.",
+        };
+      }
+      // A rejected key is ours to fix; the player is not shown it.
+      if (created.status === 401) {
         return { ok: false, error: "Deposits are being set up. Please try again shortly." };
       }
-      if (created.status === 429) {
-        return { ok: false, error: "Too many payment attempts. Wait a minute, then try again." };
+      if (created.status >= 500) {
+        return { ok: false, error: "The payment service is having trouble. Please try again shortly." };
       }
-      if (created.status === 409) return { ok: false, error: "That deposit was already started. Try again." };
-      if (created.status === 400) {
-        return { ok: false, error: "That payment was not accepted. Check the number and amount, then try again." };
-      }
-      return { ok: false, error: "Could not start your payment. Please try again." };
+      // 400, 403, 409, 429: Velora's own message says what to fix or how long to wait.
+      return {
+        ok: false,
+        error:
+          created.error ||
+          (created.status === 429
+            ? "Too many payment attempts. Wait a minute, then try again."
+            : "That payment was not accepted. Check the number and amount, then try again."),
+      };
     }
 
     // The player goes to the exact URL PotPay returned, nothing rebuilt.
